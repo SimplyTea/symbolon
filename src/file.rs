@@ -91,6 +91,12 @@ pub const DEFAULT_MAX_FILE_SIZE: u64 = 1 << 30;
 /// The most any limit can be raised to: 4 GiB. (The offer carries a 64-bit
 /// size, so raising this later does not change the wire format.)
 pub const HARD_MAX_FILE_SIZE: u64 = 4 << 30;
+/// Chunks kept outstanding per download. With the default 256 KiB chunk that
+/// is 2 MiB in flight: enough to keep a link busy, small enough not to flood.
+pub const WINDOW: usize = 8;
+/// The most chunks a server answers from ONE request (a request may name up
+/// to 64). Extra indices are ignored; an honest receiver asks again.
+pub const MAX_CHUNKS_PER_REQUEST: usize = 16;
 /// How many bytes from the start of the file travel in the offer.
 pub const PREFIX_LEN: usize = 512;
 /// Longest file name (in UTF-8 bytes) allowed in an offer.
@@ -516,6 +522,15 @@ pub trait FileSink: Send {
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()>;
     /// Called once, after every chunk is verified and written.
     fn finish(&mut self) -> io::Result<()>;
+    /// Read back `buf.len()` bytes at `offset` from data written by an EARLIER
+    /// attempt, to let a restarted download keep what it already has. Return
+    /// `Ok(true)` if `buf` was filled, `Ok(false)` if the sink has nothing
+    /// there (the default: a sink that cannot resume simply starts over).
+    /// Whatever is read is hashed against the manifest before it is trusted,
+    /// so a damaged or wrong leftover only costs a re-download.
+    fn read_back(&mut self, _offset: u64, _buf: &mut [u8]) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Writes to `<path>.part` and moves it to `<path>` only when the whole file
@@ -536,6 +551,8 @@ pub struct PartFileSink {
     file: Option<fs::File>,
     part: PathBuf,
     path: PathBuf,
+    /// Opened with [`PartFileSink::resume`]: only then is old data read back.
+    resumed: bool,
 }
 
 fn part_path(path: &Path) -> PathBuf {
@@ -561,6 +578,7 @@ impl PartFileSink {
         }
         let part = part_path(path);
         let file = fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true) // fails if anything, even a symlink, is there
             .open(&part)?;
@@ -571,12 +589,15 @@ impl PartFileSink {
             file: Some(file),
             part,
             path: path.to_path_buf(),
+            resumed: false,
         })
     }
 
     /// Continue an earlier download: reopen an existing `<path>.part`. It must
-    /// be a plain file (not a link) of exactly `size` bytes. Use together with
-    /// [`FileReceiver::restore_verified`].
+    /// be a plain file (not a link) of exactly `size` bytes. The receiver then
+    /// re-hashes what is in it ([`FileReceiver::reuse_existing`], called for
+    /// you by the group and 1:1 layers) and keeps only chunks that match the
+    /// manifest, so nothing saved is ever taken on trust.
     pub fn resume(path: &Path, size: u64) -> io::Result<PartFileSink> {
         if something_exists(path) {
             return Err(io::Error::new(
@@ -592,11 +613,12 @@ impl PartFileSink {
                 "the partial file is not a plain file of the expected size",
             ));
         }
-        let file = fs::OpenOptions::new().write(true).open(&part)?;
+        let file = fs::OpenOptions::new().read(true).write(true).open(&part)?;
         Ok(PartFileSink {
             file: Some(file),
             part,
             path: path.to_path_buf(),
+            resumed: true,
         })
     }
 }
@@ -609,6 +631,20 @@ impl FileSink for PartFileSink {
             .ok_or_else(|| io::Error::other("download already finished"))?;
         f.seek(SeekFrom::Start(offset))?;
         f.write_all(data)
+    }
+    fn read_back(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+        if !self.resumed {
+            return Ok(false); // a brand-new part file holds nothing of value
+        }
+        let Some(f) = self.file.as_mut() else {
+            return Ok(false);
+        };
+        f.seek(SeekFrom::Start(offset))?;
+        match f.read_exact(buf) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(e) => Err(e),
+        }
     }
     fn finish(&mut self) -> io::Result<()> {
         if let Some(f) = self.file.take() {
@@ -657,6 +693,8 @@ pub struct FileReceiver {
     done_count: u32,
     in_flight: HashSet<u32>,
     finished: bool,
+    /// `reuse_existing` has run (it only ever needs to once).
+    reused: bool,
 }
 
 impl FileReceiver {
@@ -674,6 +712,7 @@ impl FileReceiver {
             done_count: 0,
             in_flight: HashSet::new(),
             finished: false,
+            reused: false,
         })
     }
 
@@ -701,6 +740,39 @@ impl FileReceiver {
             return Err(bad("manifest does not match the offer"));
         }
         self.manifest = Some(manifest.leaves);
+        self.maybe_finish()?;
+        Ok(self.progress())
+    }
+
+    /// Keep what an earlier attempt already wrote. For each chunk, read it
+    /// back from the sink ([`FileSink::read_back`]) and mark it done ONLY if
+    /// its hash matches the manifest; everything else will be requested
+    /// again. Nothing that was saved is trusted, so a damaged, truncated or
+    /// wrong leftover file just means a longer download. The manifest must be
+    /// set; this does its work once (later calls return the progress).
+    /// A sink that cannot read back (the default) keeps nothing.
+    pub fn reuse_existing(&mut self) -> Result<Progress> {
+        let Some(leaves) = self.manifest.as_ref() else {
+            return Err(bad("manifest is needed before reusing earlier data"));
+        };
+        if self.reused || self.finished {
+            return Ok(self.progress());
+        }
+        self.reused = true;
+        for (i, want) in leaves.iter().enumerate() {
+            if self.done[i] {
+                continue;
+            }
+            let index = i as u32;
+            let mut buf = vec![0u8; self.offer.chunk_len(index)];
+            let offset = i as u64 * self.offer.chunk_size as u64;
+            // A read error just means "start this chunk over".
+            if matches!(self.sink.read_back(offset, &mut buf), Ok(true)) && leaf_hash(&buf) == *want
+            {
+                self.done[i] = true;
+                self.done_count += 1;
+            }
+        }
         self.maybe_finish()?;
         Ok(self.progress())
     }
@@ -803,16 +875,19 @@ impl FileReceiver {
         self.finished
     }
 
-    /// Which chunks are verified and written, to save so a download can
-    /// resume after a restart (one flag per chunk). Only trust a saved copy if
-    /// the sink's data was flushed to disk before it was saved.
+    /// Which chunks are verified and written (one flag per chunk).
+    ///
+    /// To resume after a restart prefer [`FileReceiver::reuse_existing`]: it
+    /// re-hashes what the sink holds and needs nothing saved. This list is
+    /// only useful for showing progress.
     pub fn verified_chunks(&self) -> Vec<bool> {
         self.done.clone()
     }
 
     /// Restore progress saved by [`FileReceiver::verified_chunks`]. The
-    /// manifest must already be set. The restored chunks are not re-checked;
-    /// that is only sound if the sink really holds them.
+    /// manifest must already be set. The restored chunks are NOT re-checked,
+    /// which is only sound if the sink really holds them: unless you control
+    /// that, use [`FileReceiver::reuse_existing`] instead.
     pub fn restore_verified(&mut self, verified: &[bool]) -> Result<Progress> {
         if self.manifest.is_none() {
             return Err(bad("manifest is needed before restoring progress"));
@@ -1005,6 +1080,15 @@ mod tests {
         fn finish(&mut self) -> io::Result<()> {
             *self.finished.lock().unwrap() += 1;
             Ok(())
+        }
+        fn read_back(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+            let d = self.data.lock().unwrap();
+            let end = offset as usize + buf.len();
+            if d.len() < end {
+                return Ok(false);
+            }
+            buf.copy_from_slice(&d[offset as usize..end]);
+            Ok(true)
         }
     }
 
@@ -1501,6 +1585,129 @@ mod tests {
             rx.receive_chunk(i, &server.chunk(i).unwrap()).unwrap();
         }
         assert_eq!(fs::read(&dest).unwrap(), sample(40_000));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---- resuming: keep only what re-hashes correctly ----
+
+    #[test]
+    fn leftover_data_is_kept_only_where_it_matches_the_manifest() {
+        let bytes = sample(40_000); // three chunks of 16 KiB
+        let (server, offer, manifest) = serve(bytes.clone());
+        let cs = MIN_CHUNK_SIZE as usize;
+        // An earlier attempt left chunk 0 intact and chunk 1 with one flipped
+        // byte; chunk 2 was never written.
+        let mut left = bytes[..2 * cs].to_vec();
+        left[cs + 10] ^= 0x01;
+        let (sink, data, finished) = mem_sink();
+        *data.lock().unwrap() = left;
+        let mut rx = FileReceiver::new(offer, sink, DEFAULT_MAX_FILE_SIZE).unwrap();
+        rx.set_manifest(manifest).unwrap();
+        let p = rx.reuse_existing().unwrap();
+        assert_eq!((p.done, p.total, p.complete), (1, 3, false));
+        // Only the damaged chunk and the missing one are asked for.
+        assert_eq!(rx.next_requests(8), vec![1, 2]);
+        rx.receive_chunk(1, &server.chunk(1).unwrap()).unwrap();
+        rx.receive_chunk(2, &server.chunk(2).unwrap()).unwrap();
+        assert!(rx.is_complete());
+        assert_eq!(*finished.lock().unwrap(), 1);
+        assert_eq!(
+            *data.lock().unwrap(),
+            bytes,
+            "the bad chunk was overwritten"
+        );
+    }
+
+    #[test]
+    fn a_leftover_that_is_already_complete_finishes_at_once() {
+        let bytes = sample(40_000);
+        let (_server, offer, manifest) = serve(bytes.clone());
+        let (sink, data, finished) = mem_sink();
+        *data.lock().unwrap() = bytes;
+        let mut rx = FileReceiver::new(offer, sink, DEFAULT_MAX_FILE_SIZE).unwrap();
+        rx.set_manifest(manifest).unwrap();
+        assert!(rx.reuse_existing().unwrap().complete);
+        assert_eq!(*finished.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_leftover_of_the_wrong_content_keeps_nothing() {
+        let (_server, offer, manifest) = serve(sample(40_000));
+        let (sink, data, _) = mem_sink();
+        *data.lock().unwrap() = vec![0xAA; 40_000]; // same size, someone else's bytes
+        let mut rx = FileReceiver::new(offer, sink, DEFAULT_MAX_FILE_SIZE).unwrap();
+        rx.set_manifest(manifest).unwrap();
+        assert_eq!(rx.reuse_existing().unwrap().done, 0);
+    }
+
+    #[test]
+    fn reusing_needs_the_manifest_and_only_runs_once() {
+        let (_server, offer, manifest) = serve(sample(40_000));
+        let (sink, data, _) = mem_sink();
+        let mut rx = FileReceiver::new(offer, sink, DEFAULT_MAX_FILE_SIZE).unwrap();
+        assert!(rx.reuse_existing().is_err(), "no manifest yet");
+        rx.set_manifest(manifest).unwrap();
+        rx.reuse_existing().unwrap();
+        // Data that appears later is not picked up by a second call.
+        *data.lock().unwrap() = sample(40_000);
+        assert_eq!(rx.reuse_existing().unwrap().done, 0);
+    }
+
+    #[test]
+    fn a_sink_that_cannot_read_back_simply_starts_over() {
+        struct WriteOnly;
+        impl FileSink for WriteOnly {
+            fn write_at(&mut self, _: u64, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+            fn finish(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (_server, offer, manifest) = serve(sample(40_000));
+        let mut rx = FileReceiver::new(offer, Box::new(WriteOnly), DEFAULT_MAX_FILE_SIZE).unwrap();
+        rx.set_manifest(manifest).unwrap();
+        assert_eq!(rx.reuse_existing().unwrap().done, 0);
+    }
+
+    #[test]
+    fn a_part_file_resumes_from_what_verifies_and_a_new_one_keeps_nothing() {
+        let dir = scratch_dir("reuse");
+        let dest = dir.join("out.bin");
+        let bytes = sample(40_000);
+        let (server, offer, manifest) = serve(bytes.clone());
+        // First attempt gets chunks 0 and 1, then the process "dies".
+        {
+            let sink = PartFileSink::create(&dest, offer.size).unwrap();
+            let mut rx =
+                FileReceiver::new(offer.clone(), Box::new(sink), DEFAULT_MAX_FILE_SIZE).unwrap();
+            rx.set_manifest(manifest.clone()).unwrap();
+            // A brand-new part file holds nothing of value, even if it is all zeros.
+            assert_eq!(rx.reuse_existing().unwrap().done, 0);
+            rx.receive_chunk(0, &server.chunk(0).unwrap()).unwrap();
+            rx.receive_chunk(1, &server.chunk(1).unwrap()).unwrap();
+        }
+        // While it was down, a byte of chunk 1 got damaged on disk.
+        let part = dir.join("out.bin.part");
+        let mut raw = fs::read(&part).unwrap();
+        raw[MIN_CHUNK_SIZE as usize + 3] ^= 0xFF;
+        fs::write(&part, &raw).unwrap();
+
+        let sink = PartFileSink::resume(&dest, offer.size).unwrap();
+        let mut rx =
+            FileReceiver::new(offer.clone(), Box::new(sink), DEFAULT_MAX_FILE_SIZE).unwrap();
+        rx.set_manifest(manifest).unwrap();
+        assert_eq!(
+            rx.reuse_existing().unwrap().done,
+            1,
+            "only chunk 0 verifies"
+        );
+        assert_eq!(rx.next_requests(8), vec![1, 2]);
+        for i in [1, 2] {
+            rx.receive_chunk(i, &server.chunk(i).unwrap()).unwrap();
+        }
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+        assert!(!part.exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 

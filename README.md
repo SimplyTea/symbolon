@@ -33,6 +33,7 @@ audited**; do not protect anything important with it yet
 | [Ordering](docs/ORDERING.md) | Why there is no global order; Lamport clock and other options |
 | [Storage and plug-ins](docs/STORAGE_AND_PLUGINS.md) | The traits you can replace; encryption at rest |
 | [File transfer](docs/FILES.md) | Offers shown before download, hash-checked chunks, limits, what is built so far |
+| [Key derivation](docs/KEY_DERIVATION.md) | Keys for add-ons: from your identity, or shared by both peers of a session |
 | [Discovery](docs/DISCOVERY.md) | Finding peers on a LAN, and what it costs in privacy |
 | [Future crypto](docs/FUTURE_CRYPTO.md) | Post-quantum, MLS, and why not sender keys |
 | [Threat model](docs/THREAT_MODEL.md) | Who we defend against, metadata, known gaps |
@@ -110,7 +111,7 @@ Run it with `cargo run --example two_peers`. For groups see
 ## Tests and tools
 
 ```
-cargo test                       # 269 tests: unit plus real-TCP integration
+cargo test                       # 302 tests: unit plus real-TCP integration
 cargo run --release --example bench > bench.csv   # per-operation CPU costs
 cargo run --example wire_dump    # real bytes of every message, field by field
 ```

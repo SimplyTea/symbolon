@@ -167,7 +167,10 @@ key and ciphertext; none of the key exchange can be swapped without detection.
 `HKDF-SHA256(salt = full transcript, input = combined secret)` expanded under the
 labels `"initiator-to-responder"` and `"responder-to-initiator"` into two
 independent 32-byte keys, one per direction. A third derivation seeds the
-[ratchet](SESSIONS.md).
+[ratchet](SESSIONS.md). A fourth, `HKDF-SHA256(salt = transcript, input = combined)`
+under the label `"symbolon/exporter/v1"`, is the exporter secret behind
+`Session::export_key` ([Key derivation](KEY_DERIVATION.md)); it never leaves the
+library and is unrelated to the other three.
 
 **Who can see what.** A passive eavesdropper sees two blocks of key material
 (random-looking) and then two encrypted blobs: no identity, version or epoch (a unit test
@@ -415,6 +418,25 @@ An **Existence** notice is exactly an Application message with the content
 replaced by its 32-byte hash, so it can be checked against the same chain and
 signature. A **Receipt** includes the content hash so it proves *which* bytes
 were received, not just "something with that number".
+
+### 6.6 One-to-one chat (`Direct`, an alternative to group messages)
+
+A two-person chat that wants text and files uses the `Direct` layer
+(`src/direct.rs`) instead of group messages. It sits where layer 5 does:
+inside the ratchet blob, ONE type byte then a body.
+
+| Type | Name | Body |
+|---:|---|---|
+| 0 | Text | the message bytes |
+| 1 | Offer | a file offer, as in [Files](FILES.md#the-offer) |
+| 2 | Frame | a file frame, as in 6.5 |
+| 3 | Withdraw | the 32-byte file id: "I am no longer offering this" |
+
+So a text message costs one byte more than the raw session. No signatures:
+the session already authenticates every message as coming from this peer. A
+bare `Session` still carries raw bytes, so an app that wants its own format
+can ignore `Direct`. Unknown types, truncated bodies and frames nobody asked
+for are dropped without ending the chat.
 
 ## 7. At rest: the files
 

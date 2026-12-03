@@ -254,6 +254,10 @@ pub struct HandshakeResult {
     pub peer_epoch: [u8; 16],
     /// The epoch WE presented in this handshake.
     pub own_epoch: [u8; 16],
+    /// Secret for [`crate::session::Session::export_key`]: derived from this
+    /// handshake with its own label, so it is independent of the message keys
+    /// and the ratchet. Wiped on drop.
+    pub(crate) exporter_secret: zeroize::Zeroizing<[u8; 32]>,
 }
 
 /// Size of an ML-KEM-768 encapsulation (public) key, from FIPS 203.
@@ -566,6 +570,7 @@ pub fn run_initiator_as<S: Read + Write>(
         ratchet,
         peer_epoch: r.epoch,
         own_epoch: *own_epoch,
+        exporter_secret: crate::derive::exporter_secret(&combined, &t),
     })
 }
 
@@ -726,6 +731,7 @@ pub fn run_responder_as<S: Read + Write>(
         ratchet,
         peer_epoch: i.epoch,
         own_epoch: *own_epoch,
+        exporter_secret: crate::derive::exporter_secret(&combined, &t),
     })
 }
 

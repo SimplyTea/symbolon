@@ -1,0 +1,17 @@
+[package]
+name = "symbolon-desktop"
+description = "A desktop window for Symbolon: 1:1 chat, files, and a wire view"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# This crate is NOT part of the library's build: it has its own lock file and
+# its own (large) GUI dependencies, so `cargo build` in the library folder never
+# touches them. It only uses the library's public API.
+[workspace]
+
+[dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+symbolon = { path = "../.." }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+ed25519-dalek = "=2.1.1"

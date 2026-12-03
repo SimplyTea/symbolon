@@ -1,10 +1,10 @@
 # Build output
-/target/
+target/
 
 # Never commit identities, keys or debug traces (they contain secrets/plaintext)
 *.enc
+*.env
 *.log
-.p2pchat/
 .symbolon/
 *.key
 *.pem

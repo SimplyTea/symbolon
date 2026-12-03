@@ -31,17 +31,9 @@ use super::{GroupEvent, GroupHub, GroupMessage};
 use crate::error::{ChatError, Result};
 use crate::file::{
     prepare, ChunkSource, FileFrame, FileId, FileOffer, FileReceiver, FileServer, FileSink,
-    Manifest,
+    Manifest, MAX_CHUNKS_PER_REQUEST, WINDOW,
 };
 use crate::identity::{Identity, PeerId};
-
-/// Chunks kept outstanding per download. With the default 256 KiB chunk that
-/// is 2 MiB in flight: enough to keep a link busy, small enough not to flood.
-const WINDOW: usize = 8;
-
-/// The most chunks we answer from ONE request (a request may name up to 64).
-/// Extra indices are ignored; an honest receiver asks again.
-const MAX_CHUNKS_PER_REQUEST: usize = 16;
 
 /// A running download.
 struct Download {

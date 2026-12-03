@@ -45,6 +45,7 @@ use symbolon::identity::{
 };
 use symbolon::session::{Role, Session, SessionConfig};
 
+use super::files::Files;
 use super::{dbg, die, flag, load_identity};
 
 /// Print to stdout for people, to stderr for bots: a bot's stdout carries
@@ -483,6 +484,7 @@ fn run_group(args: &[String], bot: bool) {
         identity: Arc::clone(&identity),
         connected: Arc::clone(&connected),
         own_fp,
+        files: Arc::new(Files::new(args)),
     };
     for spec in flag_all(args, "--peer") {
         if let Err(e) = add_peer(&ctx, &spec) {
@@ -513,9 +515,53 @@ fn run_group(args: &[String], bot: bool) {
     let tsv = bot && flag(args, "--format").as_deref() == Some("tsv");
     {
         let hub = Arc::clone(&hub);
+        let files = Arc::clone(&ctx.files);
+        let own = *hub.own_id();
         std::thread::spawn(move || {
             while let Ok(ev) = hub.recv_event() {
                 dlog!("group", "event: {ev:?}");
+                // A bot never downloads anything (it only reports); a person
+                // gets the file policy.
+                if !bot {
+                    match &ev {
+                        GroupEvent::FileOffered { sender, seq, offer } => {
+                            // Replaying our own log lists our own offers: skip.
+                            if *sender != own {
+                                let (h1, h2) = (Arc::clone(&hub), Arc::clone(&hub));
+                                files.offered(
+                                    (*sender, *seq),
+                                    &sender.short(),
+                                    offer,
+                                    &move |k, sink| h1.accept_file(&k.0, k.1, sink),
+                                    &move |k| h2.decline_file(&k.0, k.1),
+                                );
+                            }
+                            continue;
+                        }
+                        GroupEvent::FileProgress {
+                            author,
+                            seq,
+                            done,
+                            total,
+                        } => {
+                            files.progress(&(*author, *seq), *done, *total);
+                            continue;
+                        }
+                        GroupEvent::FileComplete { author, seq } => {
+                            files.complete(&(*author, *seq));
+                            continue;
+                        }
+                        GroupEvent::FileFailed {
+                            author,
+                            seq,
+                            reason,
+                        } => {
+                            files.failed(&(*author, *seq), reason);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 if tsv {
                     show_event_tsv(ev);
                 } else {
@@ -550,6 +596,11 @@ fn run_group(args: &[String], bot: bool) {
                 }
             }
         }
+    }
+    {
+        // Input is over: nothing may be downloaded without a yes.
+        let h = Arc::clone(&hub);
+        ctx.files.decline_all(&move |k| h.decline_file(&k.0, k.1));
     }
     if !hub.persistence_healthy() {
         eprintln!("[warning: some history could NOT be saved to disk during this run]");
@@ -718,6 +769,8 @@ struct Ctx {
     identity: Arc<Identity>,
     connected: Arc<Mutex<HashSet<PeerId>>>,
     own_fp: PeerId,
+    /// Incoming file offers, downloads and the policy for them.
+    files: Arc<Files<(PeerId, u64)>>,
 }
 
 /// Start dialling `KEYHEX=HOST:PORT` if WE are the side that dials (smaller
@@ -906,6 +959,45 @@ fn handle_command(cmd: &str, ctx: &Ctx) {
                 Err(e) => println!("[deftier failed: {e}]"),
             }
         }
+        "sendfile" => {
+            let path = cmd["sendfile".len()..].trim();
+            if path.is_empty() {
+                println!("usage: /sendfile PATH");
+                return;
+            }
+            let src = match symbolon::file::FileSource::open(std::path::Path::new(path)) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("[cannot open {path}: {e}]");
+                    return;
+                }
+            };
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
+            match hub.offer_file(
+                identity,
+                Arc::new(src),
+                name.as_deref(),
+                symbolon::file::DEFAULT_CHUNK_SIZE,
+            ) {
+                Ok(seq) => println!(
+                    "[offered {} as #{seq}; members choose whether to download it]",
+                    name.as_deref().unwrap_or(path)
+                ),
+                Err(e) => println!("[cannot offer the file: {e}]"),
+            }
+        }
+        cmd2 @ ("accept" | "decline" | "y" | "n") => {
+            let n = parts.next().and_then(|v| v.parse::<u32>().ok());
+            let (h1, h2) = (Arc::clone(hub), Arc::clone(hub));
+            ctx.files.answer(
+                n,
+                matches!(cmd2, "accept" | "y"),
+                &move |k, sink| h1.accept_file(&k.0, k.1, sink),
+                &move |k| h2.decline_file(&k.0, k.1),
+            );
+        }
         "history" => {
             // Grouped by author, authors in fingerprint order (so the output is
             // stable between runs), each author's messages in their own seq
@@ -1040,6 +1132,6 @@ fn handle_command(cmd: &str, ctx: &Ctx) {
             println!("connected  : {:?}", connected.lock().unwrap().iter().map(|p| p.short()).collect::<Vec<_>>());
             println!("persistence: {}", if hub.persistence_healthy() { "ok" } else { "FAILING - history not being saved" });
         }
-        _ => println!("commands: /members /bots /history /catchup /add KEY [tier] /addbot KEY [tier] /tier FPR TIER /deftier NAME perms /peer KEY=HOST:PORT /edit SEQ text /delete SEQ /remove FPR-PREFIX /fetch FPR-PREFIX SEQ [any] /pending /receipts SEQ /read FPR-PREFIX SEQ /state /help  (// sends a literal slash)"),
+        _ => println!("commands: /members /bots /history /catchup /add KEY [tier] /addbot KEY [tier] /tier FPR TIER /deftier NAME perms /peer KEY=HOST:PORT /edit SEQ text /delete SEQ /remove FPR-PREFIX /fetch FPR-PREFIX SEQ [any] /pending /receipts SEQ /read FPR-PREFIX SEQ /sendfile PATH /accept [N] /decline [N] /y /n /state /help  (// sends a literal slash)"),
     }
 }

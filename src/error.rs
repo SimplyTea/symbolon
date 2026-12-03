@@ -106,6 +106,9 @@ pub enum ChatError {
     /// A file transfer step failed a check (bad chunk, manifest that does not
     /// match the offer, file too large, ...). The payload says which.
     FileTransfer(&'static str),
+    /// A key-derivation label or context was not acceptable (see
+    /// [`crate::derive`]).
+    KeyDerivation(&'static str),
 }
 
 impl fmt::Display for ChatError {
@@ -133,6 +136,7 @@ impl fmt::Display for ChatError {
             ChatError::MalformedMessage(reason) => write!(f, "malformed message: {reason}"),
             ChatError::InvalidConfig(reason) => write!(f, "invalid setting: {reason}"),
             ChatError::FileTransfer(reason) => write!(f, "file transfer: {reason}"),
+            ChatError::KeyDerivation(reason) => write!(f, "key derivation: {reason}"),
             ChatError::UnsupportedVersion => write!(f, "unsupported protocol version"),
             ChatError::VersionMismatch { ours, theirs } => write!(
                 f,

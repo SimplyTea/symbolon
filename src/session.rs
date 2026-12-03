@@ -232,6 +232,8 @@ pub struct Session {
     /// Hash of the most recent handshake transcript (see
     /// [`Session::session_id`]).
     transcript_hash: Mutex<[u8; 32]>,
+    /// Secret behind `export_key`; replaced with every new handshake.
+    exporter: Mutex<zeroize::Zeroizing<[u8; 32]>>,
     keys: Arc<Mutex<SessionKeys>>,
     write_stream: Arc<Mutex<Box<dyn Write + Send>>>,
     /// A separate handle to the current socket purely so `reconnect` can
@@ -519,6 +521,7 @@ impl Session {
             peer_epoch: Mutex::new(handshake_result.peer_epoch),
             negotiated_version: Mutex::new(handshake_result.negotiated_version),
             transcript_hash: Mutex::new(handshake_result.transcript_hash),
+            exporter: Mutex::new(handshake_result.exporter_secret.clone()),
             keys,
             write_stream,
             shutdown_handle: Mutex::new(Some(closer.clone())),
@@ -710,6 +713,7 @@ impl Session {
         *self.peer_id.lock().unwrap() = handshake_result.peer_id;
         *self.negotiated_version.lock().unwrap() = handshake_result.negotiated_version;
         *self.transcript_hash.lock().unwrap() = handshake_result.transcript_hash;
+        *self.exporter.lock().unwrap() = handshake_result.exporter_secret.clone();
         *self.keys.lock().unwrap() = SessionKeys {
             send_key: handshake_result.send_key,
             recv_key: handshake_result.recv_key,
@@ -867,6 +871,20 @@ impl Session {
     /// identical value - read it aloud (or compare it in a UI) as an extra
     /// check that nobody is sitting in the middle of the connection. It is
     /// not secret, and it changes on every (re)connect.
+    /// A 32-byte key that BOTH peers can compute for this connection and
+    /// nobody else can, tied to the `label` (and optional `context`) you
+    /// choose. It is unrelated to the message keys, so an add-on (voice
+    /// chat, a verification feature, ...) can use it without touching them.
+    ///
+    /// The key is fixed for the current connection and CHANGES when the link
+    /// is re-established (it comes from that handshake). Both sides must pass
+    /// the same label and context. See [`crate::derive`] for the label rules
+    /// and what is promised.
+    pub fn export_key(&self, label: &str, context: &[u8]) -> Result<crate::derive::DerivedKey> {
+        let exporter = self.exporter.lock().unwrap();
+        crate::derive::session_key(&exporter, label, context)
+    }
+
     pub fn session_id(&self) -> String {
         self.transcript_hash
             .lock()

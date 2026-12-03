@@ -420,3 +420,51 @@ ordered (see the conversation notes) before any TreeKEM code.
 - Known gaps recorded in docs/FILES.md: no stall timer (app calls `try_another_source`), disk reads on the processing thread, no resume across restarts.
 - Multi-device (device certificates, after 1.0) moved from Parked to Planned in docs/PLAN.md.
 - Next: stage 3 (1:1 envelope; options to Tea first), then stage 4 (app calls, CLI y/n, `--auto-accept`/`--auto-deny`, e2e).
+
+## Stage 3 of file sending: 1:1 chats (`Direct`, 280 tests)
+
+- Tea's call: one type byte now (0 Text, 1 Offer, 2 Frame, 3 Withdraw), "go back to another one later" = revisit a tagged envelope with the flags/TLV header idea. Recorded as a parked option in docs/PLAN.md.
+- `src/direct.rs` is a separate optional layer over `Session` (bare sessions stay raw bytes; groups unchanged). The app drives it with `next_event` / `try_next_event`; no threads started by the library.
+- API: `send_text`, `offer_file`, `withdraw_file`, `accept_file`, `decline_file`, `incoming_offer`. Events: `Text`, `FileOffered`, `FileProgress`, `FileComplete`, `FileFailed`, `FileWithdrawn`.
+- Files are keyed by file id (hash root) in 1:1, not (author, seq). One source only, so no failover.
+- Moved `WINDOW` and `MAX_CHUNKS_PER_REQUEST` into `file.rs` so groups and 1:1 share them.
+- Checks 61-70 added to docs/FILES.md. 11 tests incl. junk input, offer flood cap, lying manifest.
+- Next: stage 4 (CLI y/n prompt, --auto-accept/--auto-deny, send-file command, e2e over real TCP).
+
+## Stage 4 of file sending: the test client (281 tests, 10 e2e scripts)
+
+- Tea: downloads belong under the same default root as everything else (`~/.symbolon/downloads`) so uninstalling is deleting one folder; we do not delete it ourselves.
+- `src/bin/symbolon/files.rs`: policy (ask / `--auto-accept` / `--auto-deny`), numbered pending offers, type hint from magic bytes (zip family named by extension), unique never-overwrite names, owner-only folder.
+- Answering is `/accept [N]`, `/decline [N]`, `/y`, `/n` rather than a bare y/n line: a plain line is chat text and the 1:1 and group loops share stdin with the receiver. Deviation from "prompt y/n", said plainly to Tea.
+- 1:1 CLI now goes through `Direct` (type byte); `send_traced` takes the `Direct`, ping/pong are text events. `Direct::send_text` returns the seq.
+- Bug found by the e2e: finished/failed downloads stayed in `incoming`, so the same file offered twice showed no second offer. Fixed + unit test.
+- `scripts/e2e/files_e2e.py` (28 checks, real TCP, 1:1 and a 3-member group) added to run_all.sh; all 10 scripts pass.
+- Not done: resume after restart, stall timers, per-peer rate limits. First test across a real network (laptop <-> Pi) is Tea's.
+- Next: the key-derivation API for add-ons, then the demo app.
+
+## Key derivation for add-ons (0.4.0, 295 tests)
+
+- `src/derive.rs`: HKDF-SHA256 with source byte + length-prefixed label and context; labels 1-64 printable ASCII, `symbolon/` reserved (case-insensitive); context up to 1024 bytes; 32-byte `Zeroizing` output.
+- `Identity::derive_key` (stable, private to the identity) and `Session::export_key` (both peers agree, per handshake; changes on reconnect, tested).
+- The handshake now also derives an exporter secret (`symbolon/exporter/v1`, salt = transcript, ikm = combined), stored in `HandshakeResult` and the Session; independent of message keys and ratchet. Format change, fine while unreleased.
+- No group-wide export: groups are pairwise sessions. Verification codes need no derivation (hash of both public keys).
+- Docs: docs/KEY_DERIVATION.md, example `addon_keys`, WIRE_FORMAT, THREAT_MODEL, PLAN, README.
+- Next: demo app (needs Tea's design answers), laptop<->Pi file test (Tea's).
+
+## Download resume (0.4.0, 304 tests expected)
+
+- Design choice: save nothing. `FileSink::read_back` (default: nothing there) + `FileReceiver::reuse_existing` re-hash the leftover `.part` against the manifest and keep only matching chunks. No progress file to trust or corrupt. `PartFileSink::resume` is the only sink that reads back; a fresh `create` never does (zeros are not data).
+- Called automatically after the manifest in both the group and 1:1 download paths.
+- Client: a leftover `name.part` of the right size is continued; wrong size/not plain -> next name, leftover untouched; a name used by a running download is skipped so two downloads cannot share a part file; on an accept error a resumed part file is NOT deleted.
+- Tests: 6 unit, 1 session-level (5 of 10 chunks kept, one damaged chunk refetched), 3 e2e (right-size leftover, garbage leftover, wrong-size leftover).
+- `restore_verified` still exists but its doc now points at `reuse_existing` (it trusts the caller).
+- Next: the desktop app (egui) once Tea confirms scope; stall detection and rate limits remain.
+
+## Desktop app, first working version (apps/desktop, separate crate, egui/eframe 0.37)
+
+- Needs Rust 1.95+ (the library keeps its older pinning). `cargo run -- --demo` shows sample data.
+- Screens: unlock/create identity (`~/.symbolon/id.enc`), sidebar of peers, 1:1 chat, file cards (Accept/Decline, progress, hash-verified), New connection dialog (connect or wait; paste the peer's public key to pin it), drop a file on the window to send, wire panel.
+- Wire panel shows what the library's tracer reports (handshake steps, sequence numbers, heartbeats), not byte sizes: trace events carry no sizes by design.
+- Threads do all library work (unlock, dial/accept, handshake, hashing a file) and report through a channel; the UI never blocks. Launch flags for scripts: `--pass-file --listen/--connect --trust --name --id --download-dir`.
+- `scripts/e2e/desktop_e2e.py` drives the real window on Xvfb with fake mouse/keyboard against a CLI peer: handshake, text both ways, click Accept, byte-identical download. 6/6 pass.
+- Not yet: saved contacts (chats are per run), reconnect button, groups, outgoing-file progress (the library emits no serving events), local-time-correct "sent/read" ticks for 1:1.

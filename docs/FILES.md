@@ -1,8 +1,10 @@
 # File transfer
 
-Status: **the core is built and tested (0.4.0, stage 1); it is not yet wired
-into sessions, groups or the command line.** This page describes the design
-and says what exists. Code: `src/file.rs`.
+Status: **built and tested for 0.4.0: the core, groups, 1:1 chats and the
+test client, including real-TCP end-to-end checks.** Not yet tried across the
+internet or on the Pi. Code: `src/file.rs` (core), `src/group/files.rs`
+(groups), `src/direct.rs` (1:1), `src/bin/symbolon/files.rs` (the client's
+policy).
 
 ## What you get
 
@@ -188,13 +190,48 @@ Each row is something the code refuses to do, and where. **Built** rows are in
 | 59 | An offer **cannot be edited** into something else | |
 | 60 | Offers are acknowledged with a **delivery receipt**, like posts | |
 
+### 1:1 wiring (built, `src/direct.rs`, 11 tests)
+
+| # | Check | Notes |
+|---:|---|---|
+| 61 | The offer is believed because it came through the **authenticated session**; it is validated at decode like a group offer | No separate signature is needed with one peer |
+| 62 | Only files **we offered** are served; a request for anything else gets `Unavailable` | Tested with a raw peer |
+| 63 | A file is **never requested without `accept_file`**; an offer is only an event | Tested |
+| 64 | Replies (manifest, chunk, unavailable) are only taken for a **download we started**; others are ignored | Tested |
+| 65 | A peer that sends a **manifest with the wrong root**, or data failing a check, ends the download and nothing is written | Tested; there is no one else to ask |
+| 66 | At most **256 offers** are remembered at once; more are ignored, and repeats of the same file are ignored | Stops a peer making us hold offers forever (tested) |
+| 67 | Size limit, concurrent-download cap, "already downloading": as in groups | |
+| 68 | **Withdraw** only works on an offer we were shown | |
+| 69 | A **decline** is local and silent (tested: the offerer sees nothing) | |
+| 70 | Malformed or unknown messages are **dropped**, and the chat goes on | Tested with nine kinds of junk |
+
+### Resuming a download (built, 6 unit tests, 1 session test, 3 end-to-end)
+
+Nothing about progress is saved. When a download starts and a leftover
+`name.part` of exactly the right size exists, the receiver reads it back and
+**re-hashes every chunk against the manifest**, keeping only the ones that
+match. So there is no progress file to corrupt or forge, and a damaged,
+truncated or wrong leftover only costs a longer download.
+
+| # | Check | Notes |
+|---:|---|---|
+| 71 | Leftover data is kept **only where its hash matches the manifest**; a flipped byte, a missing tail or someone else's bytes means that chunk is fetched again | Tested, including a part file damaged on disk |
+| 72 | A **brand-new** part file is never read back, so zeros are not mistaken for data | Tested |
+| 73 | A leftover of the **wrong size** or that is not a plain file is not resumed; the new file takes another name and the leftover is untouched | End-to-end |
+| 74 | Two downloads **never write the same part file**: a name that a running download already uses is skipped | In the client |
+| 75 | If the leftover already holds the whole file, the download **finishes at once** | Tested |
+| 76 | Progress reported first is what was **already verified**, so a resumed transfer starts at its real percentage | Session test and end-to-end |
+
+Cost: resuming reads the leftover once (about the time to read the file from
+disk). Apps with their own storage implement [`FileSink::read_back`] to resume
+too; a sink that does not simply starts over.
+
 ### Still planned
 
 | Check | Where |
 |---|---|
-| The same for **1:1 sessions** (needs the small message envelope) | session wiring |
 | Rate limiting **per peer** (requests per second), beyond the per-request and per-download caps above | both |
-| **Stall detection**: a source that goes silent is only left by `try_another_source`, because the library has no timers | both |
+| **Stall detection**: a source that goes silent is only left by `try_another_source` (groups) or by the app closing the session (1:1), because the library has no timers | both |
 | Offers from a member since **removed** are not accepted, if the removal reached us first (served files already stop: no read, no answer) | group |
 
 ### Known gaps (said plainly)
@@ -203,13 +240,12 @@ Each row is something the code refuses to do, and where. **Built** rows are in
 |---|---|
 | A valid chunk we did not ask for is still accepted from the member we asked | Harmless (it is verified) but it lets that one member spend our disk writes. Chunks from anyone else are dropped |
 | **Serving reads the disk on the group's processing thread** | A busy server delays its other group traffic by up to 16 chunk reads per request. Fine for now; a worker thread is a later change |
-| A download is **not resumed after a restart** | The part file and its verified-chunk list are not saved yet |
 | **No free-disk-space check** | The part file is created at its full declared size. On most file systems that is a sparse file, but on some it reserves the space at once. An app should check free space before it accepts |
 | A leftover `.part` file is not cleaned up if a download is abandoned | The app decides (it may want to resume) |
 | `sanitize_name` does not handle **Windows reserved names** (`CON`, `NUL`) or NTFS alternate streams (`name:stream`) | An app that writes on Windows must check those too |
 | The **name and size are visible to every member** of the group, and the offer stays in the author's chain | Do not put secrets in a file name |
 | The **prefix and name say nothing reliable about the content** beyond the first 512 bytes (and `.docx` and `.zip` look the same) | Treat the file type as a claim; the library does no malware or content scanning |
-| An offer is only as trustworthy as the channel it came through | In groups: a signed message (checks 45-46). In 1:1: still planned |
+| An offer is only as trustworthy as the channel it came through | In groups: a signed message (checks 45-46). In 1:1: the authenticated session (61) |
 | The hash is SHA-256. Its security (collision and preimage resistance) is what makes the checks mean anything | See the [post-quantum status](THREAT_MODEL.md#post-quantum-status): Grover only halves its preimage strength, and collisions stay infeasible |
 
 ## Names
@@ -244,7 +280,29 @@ set the pace. Not measured on a small board.
 |---|---|
 | Offer, manifest, chunk server, receiver with window, resume bookkeeping, part-file sink (no overwrite, no symlink following), frames, name sanitizing | **Built**, 22 tests |
 | Wiring into **group** messages (content kind 3, tag `0x18`, author first then other holders, events, caps) | **Built**, 9 tests |
-| Wiring into **1:1 sessions** (needs a small message envelope so a session can carry text and file messages) | Next |
-| App-facing events and accept/decline calls, auto-accept policy hook | Next |
-| CLI: y/n prompt, `--auto-accept`, `--auto-deny`, send command | Next |
-| Wire format section and end-to-end scripts | With the wiring |
+| Wiring into **1:1 sessions** (`Direct`: one type byte, then text, offer, frame or withdraw) | **Built**, 11 tests |
+| App-facing events and accept/decline calls | **Built** (`GroupEvent::File*`, `DirectEvent::File*`, `accept_file`, `decline_file`) |
+| Auto-accept / auto-deny / ask policy | **In the app, by design.** The test client has it (below); the library never decides |
+| CLI: prompt, `--auto-accept`, `--auto-deny`, send command | **Built**, 28 end-to-end checks in `scripts/e2e/files_e2e.py` |
+| Wire format section | **Built** (WIRE_FORMAT 6.5 and 6.6) |
+
+## Using it from the test client
+
+| What | How |
+|---|---|
+| Offer a file | 1:1: `/send PATH`. Group: `/sendfile PATH` |
+| Answer an offer | `/accept [N]` or `/decline [N]`; `/y` and `/n` answer the oldest. A plain `y` line is chat text, so a message can never be mistaken for an answer |
+| Scripts | `--auto-accept` or `--auto-deny` (both is an error) |
+| Where files go | `--download-dir`, default `~/.symbolon/downloads`: the same root as the identity (`id.enc`) and group state, so removing the program's data is deleting one folder (the program does not delete it for you) |
+| Names | Cleaned to a plain file name; an existing file is never overwritten (`1-name`, `2-name`, ...); the folder is created owner-only |
+| Input ends with offers unanswered | They are declined; nothing downloads without a yes |
+| Bots | A bot reports offers but never downloads |
+| Progress | Printed at every 10%, then `[file saved] PATH` or `[file failed] ...` |
+
+## Things this stage found
+
+- A finished or failed download used to stay in the 1:1 "already seen" list, so
+  sending the same file a second time showed no offer. Fixed (and tested):
+  only open offers count as repeats.
+- **Resume** (added after the first version): a restarted download keeps what
+  it already has. See "Resuming a download" below.

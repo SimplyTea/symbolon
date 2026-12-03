@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use symbolon::direct::{Direct, DirectConfig, DirectEvent};
 use symbolon::handshake::HandshakeProgress;
 use symbolon::identity::{decode_public_key, encode_public_key, Identity, PeerRegistry};
 use symbolon::persistence::EncryptedIdentity;
@@ -305,6 +306,7 @@ fn discover(args: &[String]) {
 }
 
 // Group mode lives in its own file (declared after `dlog!` so it can use it).
+mod files;
 mod group;
 
 /// Milliseconds elapsed since `t`, as a float.
@@ -401,6 +403,10 @@ FLAGS:
   --relay-cache N (group-run, bot-run) messages kept per sender to help others catch up (default 256)
   --padding P   pad what you SEND to hide message length: off (default), standard (256-byte blocks),
                 strong (1024) or a block size 16..65535. The other side needs no matching setting
+  --download-dir D  where accepted files are saved (default ~/.symbolon/downloads, the same
+                root as the identity and group state). Names are cleaned, nothing is overwritten
+  --auto-accept  take every file offered to you (for scripts; default is to ASK)
+  --auto-deny    refuse every file offered to you without asking
   --no-reconnect  exit when the connection ends instead of reconnecting
   --members K,K create group with these OTHER members' public keys (group-new)
   --invite HEX  the creator's invite (first group-run); needs --trust CREATOR_KEY
@@ -417,6 +423,9 @@ FLAGS:
 IN-CHAT COMMANDS (a line starting with a single `/`):
   /ping [N]     measure round-trip time through the whole stack (N times)
   /state        show session id, ratchet position, unacked count
+  /send PATH    offer a file (1:1) - the other side sees name, size and type first
+  /accept [N]   take file offer N (default: the oldest)      /y  same
+  /decline [N]  refuse it; the sender is not told            /n  same
   /help         list commands          (send a literal `/x` as `//x`)
 
 ENV:
@@ -428,7 +437,7 @@ GROUP CHAT: see the header of src/bin/symbolon/group.rs for the workflow.
   2. creator:  group-new --members KEY1,KEY2          (prints an invite)
   3. members:  group-run --invite HEX --trust CREATORKEY --bind 0.0.0.0:7000 \\
                          --peer KEY=HOST:7000 ...
-  In a group, typed lines are posts; /help lists /members /history /edit /delete ...
+  In a group, typed lines are posts; /help lists /members /history /edit /delete /sendfile ...
 
 Type lines + Enter to send; Ctrl-D to quit.";
 
@@ -605,7 +614,7 @@ fn main() {
 /// A security tool must not quietly drop something like a mistyped
 /// `--bind`: you could end up listening somewhere other than you intended.
 fn reject_unknown_arguments(args: &[String]) {
-    const WITH_VALUE: [&str; 23] = [
+    const WITH_VALUE: [&str; 24] = [
         "--id",
         "--trust",
         "--bind",
@@ -629,8 +638,9 @@ fn reject_unknown_arguments(args: &[String]) {
         "--connect-timeout",
         "--relay-cache",
         "--padding",
+        "--download-dir",
     ];
-    const SWITCHES: [&str; 8] = [
+    const SWITCHES: [&str; 10] = [
         "--debug",
         "--no-reconnect",
         "--hide-relayed",
@@ -639,6 +649,8 @@ fn reject_unknown_arguments(args: &[String]) {
         "--no-session-state",
         "--listen-only",
         "--commands",
+        "--auto-accept",
+        "--auto-deny",
     ];
     let mut i = 1; // args[0] is the command
     while i < args.len() {
@@ -792,13 +804,14 @@ fn watch_ack(session: Arc<Session>, seq: u64, t0: Instant) {
 
 /// Send one payload, with tracing. Returns false if the send failed.
 fn send_traced(
-    session: &Arc<Session>,
+    direct: &Arc<Direct>,
     payload: &[u8],
     stats: &Stats,
     last_pub: &Mutex<[u8; 32]>,
 ) -> bool {
+    let session = direct.session();
     let t0 = Instant::now();
-    match session.send(payload) {
+    match direct.send_text(payload) {
         Ok(seq) => {
             stats.sent_msgs.fetch_add(1, Ordering::Relaxed);
             stats
@@ -808,7 +821,7 @@ fn send_traced(
                 "send",
                 "seq {seq} accepted in {:.3} ms | expect {} bytes on the wire | plaintext: {}",
                 ms_since(t0),
-                expected_wire_len(payload.len()),
+                expected_wire_len(payload.len() + 1), // +1: the 1:1 type byte
                 describe(payload)
             );
             trace_ratchet(session, last_pub, "after send");
@@ -956,7 +969,13 @@ fn run(args: &[String], listening: bool) {
     let session = Arc::new(session);
     // The CURRENT session. It is swapped for a new one if the peer restarts
     // (and so cannot resume the old one), so every user takes it from here.
-    let current: Arc<Mutex<Arc<Session>>> = Arc::new(Mutex::new(Arc::clone(&session)));
+    // 1:1 text and files go through `Direct`, which adds one type byte to
+    // every message; it is rebuilt together with the session.
+    let new_direct = |s: Arc<Session>| {
+        Arc::new(Direct::new(s, DirectConfig::default()).expect("default config is valid"))
+    };
+    let current: Arc<Mutex<Arc<Direct>>> = Arc::new(Mutex::new(new_direct(Arc::clone(&session))));
+    let files: Arc<files::Files<symbolon::file::FileId>> = Arc::new(files::Files::new(args));
     let identity = Arc::new(identity);
     let registry = Arc::new(registry);
     let reconnect_how = Arc::new(Mutex::new((keep_listener, keep_addr)));
@@ -983,12 +1002,14 @@ fn run(args: &[String], listening: bool) {
             Arc::clone(&registry),
             Arc::clone(&reconnect_how),
         );
+        let files = Arc::clone(&files);
         std::thread::spawn(move || {
             let mut last_recv = Instant::now();
             loop {
-                let rx = current.lock().unwrap().clone();
-                match rx.recv() {
-                    Ok(m) => {
+                let direct = current.lock().unwrap().clone();
+                let rx = direct.session().clone();
+                match direct.next_event() {
+                    Ok(DirectEvent::Text(m)) => {
                         stats.recv_msgs.fetch_add(1, Ordering::Relaxed);
                         stats
                             .recv_bytes
@@ -1006,7 +1027,7 @@ fn run(args: &[String], listening: bool) {
                             // Reply with the same id so the sender can match it.
                             let reply = [PONG, id].concat();
                             dlog!("ping", "got ping {}; replying", String::from_utf8_lossy(id));
-                            send_traced(&rx, &reply, &stats, &last_pub);
+                            send_traced(&direct, &reply, &stats, &last_pub);
                         } else if let Some(id) = m.strip_prefix(PONG) {
                             let id: u64 = String::from_utf8_lossy(id).parse().unwrap_or(0);
                             match pings.lock().unwrap().remove(&id) {
@@ -1020,6 +1041,22 @@ fn run(args: &[String], listening: bool) {
                             println!("peer> {}", String::from_utf8_lossy(&m));
                         }
                     }
+                    Ok(DirectEvent::FileOffered { file, offer }) => {
+                        let (d1, d2) = (direct.clone(), direct.clone());
+                        files.offered(
+                            file,
+                            "peer",
+                            &offer,
+                            &move |f, sink| d1.accept_file(f, sink),
+                            &move |f| d2.decline_file(f),
+                        );
+                    }
+                    Ok(DirectEvent::FileProgress { file, done, total }) => {
+                        files.progress(&file, done, total)
+                    }
+                    Ok(DirectEvent::FileComplete { file }) => files.complete(&file),
+                    Ok(DirectEvent::FileFailed { file, reason }) => files.failed(&file, reason),
+                    Ok(DirectEvent::FileWithdrawn { file }) => files.withdrawn(&file),
                     Err(e) => {
                         if quitting.load(Ordering::SeqCst) {
                             break;
@@ -1055,7 +1092,7 @@ fn run(args: &[String], listening: bool) {
                                     fresh.session_id()
                                 );
                                 dlog!("session", "old session replaced: peer epoch changed");
-                                *current.lock().unwrap() = Arc::new(fresh);
+                                *current.lock().unwrap() = new_direct(Arc::new(fresh));
                             }
                             None => break, // quitting
                         }
@@ -1069,19 +1106,26 @@ fn run(args: &[String], listening: bool) {
     // ---- keyboard loop ----
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
-        let session = current.lock().unwrap().clone();
+        let direct = current.lock().unwrap().clone();
         if line.starts_with("//") {
-            if !send_traced(&session, &line.as_bytes()[1..], &stats, &last_pub) {
+            if !send_traced(&direct, &line.as_bytes()[1..], &stats, &last_pub) {
                 break;
             }
         } else if line.starts_with('/') {
-            command(&line, &session, &stats, &pings, &next_ping, &last_pub);
-        } else if !send_traced(&session, line.as_bytes(), &stats, &last_pub) {
+            command(
+                &line, &direct, &files, &stats, &pings, &next_ping, &last_pub,
+            );
+        } else if !send_traced(&direct, line.as_bytes(), &stats, &last_pub) {
             break;
         }
     }
 
-    let session = current.lock().unwrap().clone();
+    // Input is over: nothing may be downloaded without a yes.
+    {
+        let direct = current.lock().unwrap().clone();
+        files.decline_all(&|f| direct.decline_file(f));
+    }
+    let session = current.lock().unwrap().clone().session().clone();
     quitting.store(true, Ordering::SeqCst);
     dlog!(
         "session",
@@ -1179,14 +1223,54 @@ fn reconnect(
 /// Handle one `/command` typed by the user.
 fn command(
     line: &str,
-    session: &Arc<Session>,
+    direct: &Arc<Direct>,
+    files: &Arc<files::Files<symbolon::file::FileId>>,
     stats: &Arc<Stats>,
     pings: &Arc<Mutex<HashMap<u64, Instant>>>,
     next_ping: &Arc<AtomicU64>,
     last_pub: &Arc<Mutex<[u8; 32]>>,
 ) {
+    let session = direct.session();
     let mut parts = line.split_whitespace();
     match parts.next() {
+        Some("/send") => {
+            let path = line["/send".len()..].trim();
+            if path.is_empty() {
+                println!("usage: /send PATH");
+                return;
+            }
+            let src = match symbolon::file::FileSource::open(std::path::Path::new(path)) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("[cannot open {path}: {e}]");
+                    return;
+                }
+            };
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
+            match direct.offer_file(
+                Arc::new(src),
+                name.as_deref(),
+                symbolon::file::DEFAULT_CHUNK_SIZE,
+            ) {
+                Ok(_) => println!(
+                    "[offered {}; nothing is sent until the other side accepts]",
+                    name.as_deref().unwrap_or(path)
+                ),
+                Err(e) => println!("[cannot offer the file: {e}]"),
+            }
+        }
+        Some(cmd @ ("/accept" | "/decline" | "/y" | "/n")) => {
+            let n = parts.next().and_then(|v| v.parse::<u32>().ok());
+            let (d1, d2) = (direct.clone(), direct.clone());
+            files.answer(
+                n,
+                matches!(cmd, "/accept" | "/y"),
+                &move |f, sink| d1.accept_file(f, sink),
+                &move |f| d2.decline_file(f),
+            );
+        }
         Some("/ping") => {
             let n: u32 = parts
                 .next()
@@ -1197,7 +1281,7 @@ fn command(
                 let id = next_ping.fetch_add(1, Ordering::Relaxed);
                 pings.lock().unwrap().insert(id, Instant::now());
                 send_traced(
-                    session,
+                    direct,
                     format!("\x01PING:{id}").as_bytes(),
                     stats,
                     last_pub,
@@ -1241,7 +1325,7 @@ fn command(
             );
         }
         Some("/help") | None => println!(
-            "commands: /ping [N]   /state   /help   (start with // to send a literal slash)"
+            "commands: /ping [N]   /state   /send PATH   /accept [N]   /decline [N]   /y   /n   /help   (start with // to send a literal slash)"
         ),
         Some(other) => println!(
             "unknown command {other}; try /help (use //{} to send it as text)",

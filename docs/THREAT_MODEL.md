@@ -90,6 +90,17 @@ hybrid construction is chosen so that a flaw in it alone does not expose a
 session (the X25519 half still protects), but it is one more reason the project
 as a whole must not be trusted with anything important yet.
 
+## Keys derived for add-ons
+
+Add-ons get keys only through `Identity::derive_key` and `Session::export_key`
+([Key derivation](KEY_DERIVATION.md)). Labels in the `symbolon/` space are
+refused, label and context are length-prefixed into HKDF, and the exporter
+secret is its own derivation from the handshake, so an add-on key reveals
+nothing about the message keys or the ratchet. Remaining risks: an identity key
+is exactly as exposed as the identity file; a buggy add-on that reuses a key for
+two jobs or reuses a nonce is the add-on's bug, not something the library can
+see.
+
 ## File transfer
 
 Design and the full list of checks are in [File transfer](FILES.md). The

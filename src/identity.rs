@@ -62,6 +62,17 @@ impl Identity {
         self.signing_key.to_bytes()
     }
 
+    /// A 32-byte key for YOUR OWN use (encrypting an add-on's files, say),
+    /// derived from this identity and the `label` (and optional `context`)
+    /// you choose. The same identity, label and context give the same key on
+    /// any machine; nobody without the identity can compute it. Different
+    /// labels give independent keys, and `symbolon/...` labels are reserved.
+    /// See [`crate::derive`] for the rules and what is promised.
+    pub fn derive_key(&self, label: &str, context: &[u8]) -> Result<crate::derive::DerivedKey> {
+        let seed = zeroize::Zeroizing::new(self.signing_key.to_bytes());
+        crate::derive::identity_key(&seed, label, context)
+    }
+
     /// Our long-term public key, safe to share with anyone.
     pub fn public_key(&self) -> VerifyingKey {
         self.signing_key.verifying_key()

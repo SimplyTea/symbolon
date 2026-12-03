@@ -91,7 +91,7 @@ trade binary size against build time and debuggability.
 | Release | Contents |
 |---|---|
 | **0.3.0** | Identity-hiding handshake (built), raw 32-byte ids (built), hybrid X25519 + ML-KEM-768 handshake (built), optional padding (built, default off) |
-| **0.4.0** | File sending (core built, wiring next; see [File transfer](FILES.md)); a small API to derive extra keys from a live session (needed by add-ons) |
+| **0.4.0** | File sending (core built, wiring next; see [File transfer](FILES.md)); **built**: [key derivation](KEY_DERIVATION.md) for add-ons (identity keys and per-connection exporter keys) |
 | **Demo app** | A real app written against the library, to find API gaps before the format is frozen |
 | **1.0.0** | Format frozen. Post-quantum healing (periodic re-handshake or a post-quantum ratchet), ML-DSA signatures, key rotation, tree-based groups if the design is settled |
 | **~1.2.0** | Transports: write down the contract ("any reliable, ordered byte stream"), then add-on crates for other transports (a QUIC wrapper, a small reliable-UDP shim). Optional unreliable encrypted datagram channel next to the session |
@@ -104,6 +104,7 @@ trade binary size against build time and debuggability.
 | **Reply-to** | Reference (author, seq) of the message answered | "Sounds alright", but depends on how ordering is handled; see [Ordering](ORDERING.md) |
 | **Group-wide ordering** | Lamport clock; cross-linked chains; arrival order; consensus | Complexity felt wrong for the benefit; per-author order is correct and verifiable |
 | **Typing indicator** | App-only; or an ephemeral library channel | Mainly an app concern; also a privacy preference to ask users about |
+| **1:1 message envelope** | **One type byte** (built); a tagged envelope with length and options | One byte is the simplest and costs almost nothing. Revisit together with the on-hold flags/TLV header: if that goes ahead, switch `Direct` to it (formats may break freely while unreleased) |
 | **Compression** | Never; always; **opt-in per group** | Length leaks content (CRIME/BREACH); only worth it if someone needs it |
 | **Multi-device** | Same key on every device; one key per device; devices behind one gateway | Same key everywhere is unsafe (ratchet state cannot be shared), so it was skipped. Now PLANNED, after 1.0: one key per device, each certified by the account key (like bot sponsor certificates); a home-node gateway is the cheap fallback |
 
